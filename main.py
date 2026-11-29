@@ -4,7 +4,9 @@ import argparse
 import asyncio
 import json
 import os
+import re
 import sys
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -20,10 +22,12 @@ from booking_page import (
     install_dom_submit_guard,
     save_failure_artifacts,
     select_semantic_option,
+    wait_for_booking_identity,
 )
 from browser import create_browser, install_dry_run_network_guard
 from live_booking import (
     SubmissionRequestTemplate,
+    is_daily_limit_message,
     is_release_not_open_message,
     is_transient_selection_conflict_message,
     scan_all_venues,
@@ -59,6 +63,7 @@ def parse_args() -> argparse.Namespace:
         help="Wait this many seconds after the scheduled release before opening booking",
     )
     parser.add_argument("--once", action="store_true", help="Scan once instead of retrying")
+    parser.add_argument("--debug-trace", action="store_true", help="Record a local Playwright trace of the booking flow")
     parser.add_argument("--only-venue", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--only-slot", help=argparse.SUPPRESS)
     return parser.parse_args()
@@ -123,16 +128,25 @@ async def return_to_booking_form(page, logger) -> bool:
     if page.is_closed():
         return False
     try:
+        if await booking_form_visible(page):
+            return True
         tab = page.get_by_text("羽毛球场地预约", exact=True).first
         if not await tab.count() or not await tab.is_visible():
             return False
         await tab.click()
         await accept_notice_if_present(page, logger)
+        if not await booking_form_visible(page):
+            return False
         logger.info("Returned directly from progress query to booking form")
         return True
     except Exception as exc:
         logger.warning("Direct return to booking form failed; using portal fallback: %s", exc)
         return False
+
+
+async def booking_form_visible(page) -> bool:
+    submit = page.locator("button").filter(has_text=re.compile(r"提\s*交")).first
+    return bool(await submit.count() and await submit.is_visible())
 
 
 async def reset_booking_form_after_rejection(
@@ -145,6 +159,8 @@ async def reset_booking_form_after_rejection(
         await page.reload(wait_until="domcontentloaded")
         await ensure_service_login(page, config, logger, username, password)
         await accept_notice_if_present(page, logger)
+        if not await return_to_booking_form(page, logger):
+            return False
         logger.info("Booking form reset after rejected submission")
         return True
     except Exception as exc:
@@ -175,6 +191,8 @@ def is_ambiguous_submission_timeout(result: BookingAttemptResult) -> bool:
         for marker in (
             "Submission response timed out",
             "Submission request was not sent",
+            "API submission response timed out",
+            "API submission failed",
         )
     )
 
@@ -269,6 +287,7 @@ async def prepare_booking_selection(
     slot: str,
     logger,
 ) -> None:
+    await wait_for_booking_identity(page, logger)
     await fill_contact(page, phone, logger)
     await select_semantic_option(page, "个人", BookingStatus.CATEGORY_NOT_FOUND, logger)
     await select_booking_choice(page, venue, target_date, slot)
@@ -455,20 +474,54 @@ async def attempt_api_parallel_pair(
 ):
     """Capture the SPA request once, then race both hours through its API."""
     first_venue, first_slot = plan.selections[0]
-    await prepare_booking_selection(
-        page, phone, first_venue, target_date, first_slot, logger
-    )
+    try:
+        await prepare_booking_selection(
+            page, phone, first_venue, target_date, first_slot, logger
+        )
+    except BookingError as exc:
+        if exc.status is not BookingStatus.NETWORK_ERROR:
+            raise
+        logger.warning("API preparation could not load applicant profile: %s", exc)
+        return None
     captured: list[SubmissionRequestTemplate] = []
-    first_result = await submit_selected_booking(
-        page,
-        first_venue,
-        target_date,
-        first_slot,
-        ROOT,
-        logger,
-        success_wait_ms=0,
-        request_template_sink=captured,
-    )
+    try:
+        first_result = await submit_selected_booking(
+            page,
+            first_venue,
+            target_date,
+            first_slot,
+            ROOT,
+            logger,
+            success_wait_ms=0,
+            request_template_sink=captured,
+        )
+    except BookingError as exc:
+        if exc.status is not BookingStatus.NETWORK_ERROR:
+            raise
+        logger.warning("API_TEMPLATE_CAPTURE_FAILED: %s", exc)
+        confirmed = await confirm_booking_in_progress(
+            page, first_venue, target_date, first_slot, logger
+        )
+        if not confirmed:
+            return None
+        first_result = BookingAttemptResult(
+            True,
+            first_venue,
+            first_slot,
+            target_date,
+            "success confirmed from progress query",
+            0,
+        )
+    if is_daily_limit_message(first_result.message):
+        second_venue, second_slot = plan.selections[1]
+        second_result = BookingAttemptResult(
+            False, second_venue, second_slot, target_date, first_result.message,
+            first_result.response_code,
+        )
+        return [
+            (page, first_venue, first_slot, first_result, 0),
+            (page, second_venue, second_slot, second_result, 0),
+        ]
     gate_rejections = [0, 0]
     results: list[BookingAttemptResult | None] = [None, None]
     pending: set[int] = {1}
@@ -517,19 +570,28 @@ async def attempt_api_parallel_pair(
         for index, raw in zip(indices, raw_results):
             venue, slot = plan.selections[index]
             if isinstance(raw, BaseException):
+                if isinstance(raw, asyncio.CancelledError):
+                    raise raw
                 logger.warning(
                     "API_PARALLEL_LANE_ERROR venue=%d slot=%s error=%s",
                     venue,
                     slot,
                     raw,
                 )
+                confirmed = await confirm_booking_in_progress(
+                    page, venue, target_date, slot, logger
+                )
                 results[index] = BookingAttemptResult(
-                    False,
+                    confirmed,
                     venue,
                     slot,
                     target_date,
-                    f"{type(raw).__name__}: {raw}",
-                    None,
+                    (
+                        "success confirmed from progress query"
+                        if confirmed
+                        else f"{type(raw).__name__}: {raw}"
+                    ),
+                    0 if confirmed else None,
                 )
                 pending.discard(index)
             elif is_release_not_open_message(raw.message):
@@ -559,6 +621,21 @@ async def run(args: argparse.Namespace) -> int:
     config = load_config(args.config)
     context = None
     page = None
+    trace_path: Path | None = None
+
+    @asynccontextmanager
+    async def playwright_with_trace():
+        async with async_playwright() as playwright:
+            try:
+                yield playwright
+            finally:
+                if context is not None and trace_path is not None:
+                    try:
+                        await context.tracing.stop(path=str(trace_path))
+                        logger.info("Booking debug trace saved: %s", trace_path)
+                    except Exception as exc:
+                        logger.warning("Could not save booking debug trace: %s", exc)
+                    os.environ.pop("BOOKING_DEBUG_TRACE", None)
 
     try:
         phone = os.getenv("CONTACT_PHONE", "").strip()
@@ -589,7 +666,7 @@ async def run(args: argparse.Namespace) -> int:
         )
         await wait_until(preopen_at, logger, "browser pre-open")
 
-        async with async_playwright() as playwright:
+        async with playwright_with_trace() as playwright:
             context = await create_browser(playwright, config, ROOT, logger)
             portal_page = await prepare_portal_page(
                 context, config, logger, username, password
@@ -598,6 +675,12 @@ async def run(args: argparse.Namespace) -> int:
             page = await open_booking_service(
                 context, portal_page, config, logger, username, password
             )
+            if args.debug_trace:
+                trace_path = ROOT / "data" / "traces" / f"booking_{datetime.now():%Y%m%d_%H%M%S}.zip"
+                trace_path.parent.mkdir(parents=True, exist_ok=True)
+                await context.tracing.start(screenshots=True, snapshots=True, sources=False)
+                os.environ["BOOKING_DEBUG_TRACE"] = "1"
+                logger.info("Booking debug trace started: %s", trace_path)
             if is_live:
                 logger.warning("LIVE MODE ARMED: successful selections will create real bookings")
             else:
@@ -647,7 +730,7 @@ async def run(args: argparse.Namespace) -> int:
                     allow_different = bool(
                         booking_cfg.get("allow_different_venues_for_consecutive_hours", True)
                     )
-                    early_stop_slots = (
+                    early_stop_slots = None if not is_live else (
                         continuation_slots
                         if continuation_slots
                         else list(ordered_groups[0]["slots"])
@@ -698,6 +781,9 @@ async def run(args: argparse.Namespace) -> int:
 
                 if plan is None:
                     logger.info("No preferred slot is currently available")
+                    if not is_live and args.once:
+                        logger.info("DRY RUN scan completed across all venues; no preferred plan available")
+                        return 0
                 elif not is_live:
                     logger.info("DRY RUN selected plan: %s", plan)
                     await page.screenshot(
@@ -751,11 +837,27 @@ async def run(args: argparse.Namespace) -> int:
                         if parallel_results is None:
                             serial_fallback_active = True
                             logger.warning(
-                                "SERIAL_FALLBACK_ACTIVE: parallel preparation failed; "
-                                "all remaining attempts will use the sequential strategy"
+                                "SERIAL_FALLBACK_ACTIVE: parallel setup or first submission failed; "
+                                "refreshing availability before browser-only retry"
                             )
+                            if not await reset_booking_form_after_rejection(
+                                page, config, logger, username, password
+                            ):
+                                portal_page = await prepare_portal_page(
+                                    context, config, logger, username, password
+                                )
+                                page = await open_booking_service(
+                                    context, portal_page, config, logger, username, password
+                                )
+                            continue
 
                     if parallel_results is not None:
+                        if any(
+                            result is not None and is_daily_limit_message(result.message)
+                            for _, _, _, result, _ in parallel_results
+                        ):
+                            logger.error("DAILY_BOOKING_LIMIT_REACHED: no further submissions for this date")
+                            return 4 if completed else 5
                         reusable_page = None
                         pending_slots: list[str] = []
                         preferred_venue = plan.selections[0][0]
@@ -833,13 +935,18 @@ async def run(args: argparse.Namespace) -> int:
                             logger.info("Booking target achieved in parallel: %s", sorted(completed))
                             return 0
 
-                        if reusable_page is None and not release_gate_blocked:
-                            portal_page = await prepare_portal_page(
-                                context, config, logger, username, password
-                            )
-                            reusable_page = await open_booking_service(
-                                context, portal_page, config, logger, username, password
-                            )
+                        if reusable_page is None:
+                            if release_gate_blocked and not parallel_degraded and await return_to_booking_form(
+                                page, logger
+                            ):
+                                reusable_page = page
+                            else:
+                                portal_page = await prepare_portal_page(
+                                    context, config, logger, username, password
+                                )
+                                reusable_page = await open_booking_service(
+                                    context, portal_page, config, logger, username, password
+                                )
                         if reusable_page is not None:
                             page = reusable_page
 
@@ -889,6 +996,20 @@ async def run(args: argparse.Namespace) -> int:
                             page = await open_booking_service(
                                 context, portal_page, config, logger, username, password
                             )
+                        try:
+                            await wait_for_booking_identity(page, logger)
+                        except BookingError as exc:
+                            logger.warning("Booking form identity is not ready: %s", exc)
+                            if not await reset_booking_form_after_rejection(
+                                page, config, logger, username, password
+                            ):
+                                portal_page = await prepare_portal_page(
+                                    context, config, logger, username, password
+                                )
+                                page = await open_booking_service(
+                                    context, portal_page, config, logger, username, password
+                                )
+                            break
                         await fill_contact(page, phone, logger)
                         await select_semantic_option(
                             page, "个人", BookingStatus.CATEGORY_NOT_FOUND, logger
@@ -971,20 +1092,18 @@ async def run(args: argparse.Namespace) -> int:
                             logger.info("BOOKING_SUCCESS venue=%d slot=%s", venue, slot)
                             if args.only_venue is not None:
                                 return 0
-                            if (
-                                selection_index < len(plan.selections) - 1
-                                and len(completed) < effective_max
-                            ):
-                                continuation_slots = [
-                                    pending_slot
-                                    for _, pending_slot in plan.selections[selection_index + 1 :]
-                                    if not any(
-                                        completed_slot == pending_slot
-                                        for _, completed_slot in completed
-                                    )
-                                ]
-                                continuation_preferred_venue = venue
-                                logger.info("First booking succeeded; returning for the next hour")
+                            if len(completed) < effective_max:
+                                if selection_index < len(plan.selections) - 1:
+                                    continuation_slots = [
+                                        pending_slot
+                                        for _, pending_slot in plan.selections[selection_index + 1 :]
+                                        if not any(
+                                            completed_slot == pending_slot
+                                            for _, completed_slot in completed
+                                        )
+                                    ]
+                                    continuation_preferred_venue = venue
+                                logger.info("Booking succeeded; returning to form for another hour")
                                 if not await return_to_booking_form(page, logger):
                                     portal_page = await prepare_portal_page(
                                         context, config, logger, username, password
@@ -993,6 +1112,9 @@ async def run(args: argparse.Namespace) -> int:
                                         context, portal_page, config, logger, username, password
                                     )
                         else:
+                            if is_daily_limit_message(result.message):
+                                logger.error("DAILY_BOOKING_LIMIT_REACHED: no further submissions for this date")
+                                return 4 if completed else 5
                             ambiguous_timeout = is_ambiguous_submission_timeout(result)
                             transient_selection_conflict = (
                                 is_transient_selection_conflict_message(result.message)

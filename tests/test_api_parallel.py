@@ -4,7 +4,7 @@ from datetime import datetime, timedelta
 
 import main
 from live_booking import SubmissionRequestTemplate, submit_booking_via_api
-from models import BookingAttemptResult, BookingPlan
+from models import BookingAttemptResult, BookingError, BookingPlan, BookingStatus
 
 
 def test_api_parallel_submits_both_hours_after_gate_probe(monkeypatch, tmp_path) -> None:
@@ -59,6 +59,158 @@ def test_api_parallel_submits_both_hours_after_gate_probe(monkeypatch, tmp_path)
     assert results is not None
     assert sorted(submitted) == ["10:00-11:00", "11:00-12:00"]
     assert all(item[3].success for item in results)
+
+
+def test_first_browser_probe_timeout_switches_to_serial_fallback(monkeypatch) -> None:
+    async def prepare(*args, **kwargs):
+        return None
+
+    async def initial_submit(*args, **kwargs):
+        raise BookingError(BookingStatus.NETWORK_ERROR, "Slider verification failed after 5 attempts")
+
+    async def not_confirmed(*args, **kwargs):
+        return False
+
+    monkeypatch.setattr(main, "prepare_booking_selection", prepare)
+    monkeypatch.setattr(main, "submit_selected_booking", initial_submit)
+    monkeypatch.setattr(main, "confirm_booking_in_progress", not_confirmed)
+    results = asyncio.run(main.attempt_api_parallel_pair(
+        object(),
+        BookingPlan("2026-11-29", [(4, "08:00-09:00"), (4, "09:00-10:00")], "morning:same_venue"),
+        "2026-11-29", "13800000000", logging.getLogger("api-fallback-test"),
+        datetime.now().astimezone() + timedelta(seconds=5), 0.1,
+    ))
+    assert results is None
+
+
+def test_daily_booking_limit_stops_before_second_api_request(monkeypatch) -> None:
+    async def prepare(*args, **kwargs):
+        return None
+
+    async def initial_submit(*args, **kwargs):
+        return BookingAttemptResult(
+            False, 4, "10:00-11:00", "2026-11-30",
+            "每人每天最多预约 2 个时段：您当天已约 2 个时段，本次申请 1 个，超出限额",
+            500,
+        )
+
+    async def api_must_not_run(*args, **kwargs):
+        raise AssertionError("The API must not retry a known daily quota rejection")
+
+    monkeypatch.setattr(main, "prepare_booking_selection", prepare)
+    monkeypatch.setattr(main, "submit_selected_booking", initial_submit)
+    monkeypatch.setattr(main, "submit_booking_via_api", api_must_not_run)
+    results = asyncio.run(main.attempt_api_parallel_pair(
+        object(),
+        BookingPlan("2026-11-30", [(4, "10:00-11:00"), (4, "11:00-12:00")], "morning:same_venue"),
+        "2026-11-30", "13800000000", logging.getLogger("quota-test"),
+        datetime.now().astimezone() + timedelta(seconds=5), 0.1,
+    ))
+    assert results is not None
+    assert all(not item[3].success for item in results)
+    assert all("超出限额" in item[3].message for item in results)
+
+
+def test_api_timeout_checks_progress_before_browser_fallback(monkeypatch) -> None:
+    async def prepare(*args, **kwargs):
+        return None
+
+    async def initial_submit(*args, **kwargs):
+        kwargs["request_template_sink"].append(
+            SubmissionRequestTemplate(
+                "https://example.test/confirmBdmInfo",
+                {"content-type": "application/json"},
+                {"bookingDate": "2026-11-29", "bookingTime": "08:00:00"},
+            )
+        )
+        return BookingAttemptResult(True, 4, "08:00-09:00", "2026-11-29", "success", 0)
+
+    async def api_timeout(*args, **kwargs):
+        raise BookingError(BookingStatus.NETWORK_ERROR, "API submission response timed out")
+
+    progress_checks: list[str] = []
+
+    async def not_confirmed(page, venue, target_date, slot, logger):
+        progress_checks.append(slot)
+        return False
+
+    monkeypatch.setattr(main, "prepare_booking_selection", prepare)
+    monkeypatch.setattr(main, "submit_selected_booking", initial_submit)
+    monkeypatch.setattr(main, "submit_booking_via_api", api_timeout)
+    monkeypatch.setattr(main, "confirm_booking_in_progress", not_confirmed)
+    results = asyncio.run(main.attempt_api_parallel_pair(
+        object(),
+        BookingPlan("2026-11-29", [(4, "08:00-09:00"), (4, "09:00-10:00")], "morning:same_venue"),
+        "2026-11-29", "13800000000", logging.getLogger("api-fallback-test"),
+        datetime.now().astimezone() + timedelta(seconds=5), 0.1,
+    ))
+    assert results is not None
+    assert results[0][3].success
+    assert not results[1][3].success
+    assert main.is_ambiguous_submission_timeout(results[1][3])
+    assert progress_checks == ["09:00-10:00"]
+
+
+def test_recovery_returns_from_progress_page_to_booking_form(monkeypatch) -> None:
+    class FakePage:
+        def __init__(self) -> None:
+            self.screen = "progress"
+            self.reloads = 0
+
+        def is_closed(self):
+            return False
+
+        async def reload(self, **kwargs):
+            self.reloads += 1
+
+        @property
+        def first(self):
+            return self
+
+        def get_by_text(self, text, exact):
+            assert text == "羽毛球场地预约"
+            return self
+
+        async def count(self):
+            return 1
+
+        async def is_visible(self):
+            return True
+
+        async def click(self):
+            self.screen = "booking"
+
+    class FormLocator:
+        def __init__(self, page):
+            self.page = page
+
+        def filter(self, **kwargs):
+            return self
+
+        @property
+        def first(self):
+            return self
+
+        async def count(self):
+            return int(self.page.screen == "booking")
+
+        async def is_visible(self):
+            return self.page.screen == "booking"
+
+    page = FakePage()
+    page.locator = lambda selector: FormLocator(page)
+
+    async def noop(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(main, "ensure_service_login", noop)
+    monkeypatch.setattr(main, "accept_notice_if_present", noop)
+    recovered = asyncio.run(main.reset_booking_form_after_rejection(
+        page, {"portal": {}}, logging.getLogger("form-recovery-test"), "", ""
+    ))
+    assert recovered
+    assert page.reloads == 1
+    assert page.screen == "booking"
 
 
 class FakeApiRequest:

@@ -189,6 +189,40 @@ async def fill_contact(page: Page, phone: str, logger: logging.Logger) -> str:
     raise BookingError(BookingStatus.CONTACT_INPUT_NOT_FOUND)
 
 
+async def wait_for_booking_identity(
+    page: Page, logger: logging.Logger, timeout_ms: int = 3_000
+) -> None:
+    """Wait for the school's readonly profile fields before submitting a form."""
+    deadline = time.monotonic() + timeout_ms / 1_000
+    fields = ("申请人", "学号", "所属学院")
+    waiting_logged = False
+    while True:
+        present = await page.evaluate(
+            """labels => Object.fromEntries(labels.map(label => {
+                const item = [...document.querySelectorAll('.ant-form-item')].find(
+                    element => element.querySelector('.ant-form-item-label')?.innerText.trim() === label
+                );
+                const value = item?.querySelector('.ant-form-item-children input')?.value;
+                return [label, Boolean(value?.trim())];
+            }))""",
+            fields,
+        )
+        if all(present.values()):
+            if waiting_logged:
+                logger.info("Applicant profile fields loaded; continuing submission")
+            return
+        if not waiting_logged:
+            logger.warning("Waiting for applicant profile fields before submission")
+            waiting_logged = True
+        if time.monotonic() >= deadline:
+            missing = [label for label, ready in present.items() if not ready]
+            raise BookingError(
+                BookingStatus.NETWORK_ERROR,
+                f"Applicant profile fields did not load: {', '.join(missing)}",
+            )
+        await page.wait_for_timeout(50)
+
+
 async def select_semantic_option(
     page: Page, text: str, error: BookingStatus, logger: logging.Logger
 ) -> str:

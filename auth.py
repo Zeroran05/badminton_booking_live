@@ -4,12 +4,14 @@ import logging
 import time
 from typing import Any
 
-from playwright.async_api import Page
+from playwright.async_api import Page, TimeoutError as PlaywrightTimeoutError
 
 from models import BookingError, BookingStatus
+from slider_captcha import slider_visible, solve_slider
 
 
 LOGIN_MARKERS = ("login", "auth", "cas", "sso")
+MAX_LOGIN_SLIDER_ATTEMPTS = 5
 
 
 async def autofill_login_form(
@@ -40,6 +42,17 @@ async def autofill_login_form(
     await password_input.evaluate("el => el.removeAttribute('readonly')")
     await username_input.fill(username)
     await password_input.fill(password)
+    # The HIT SSO page checks whether this account needs a slider after the
+    # username loses focus. Wait for that check before pressing Login; otherwise
+    # the form can submit without a challenge and return a captcha error.
+    if "ids.hit.edu.cn" in page.url:
+        try:
+            await page.wait_for_function(
+                "typeof needCaptcha !== 'undefined' && needCaptcha !== ''",
+                timeout=3_000,
+            )
+        except PlaywrightTimeoutError:
+            logger.warning("Login captcha requirement check did not complete")
     if await username_input.input_value() != username or await password_input.input_value() != password:
         raise BookingError(BookingStatus.PAGE_STRUCTURE_CHANGED, "Credential form fill did not persist")
     logger.info("Portal username and password filled from local .env")
@@ -104,15 +117,26 @@ async def ensure_login(
             bool(auth_config.get("auto_submit_login", True)),
             logger,
         )
-    logger.info("Please complete login manually in Edge")
-    logger.info("Waiting for portal login")
+    logger.info("Waiting for portal login; visible slider challenges will be attempted automatically")
     deadline = time.monotonic() + int(portal.get("login_wait_seconds", 600))
+    slider_attempts = 0
     while time.monotonic() < deadline:
-        await page.wait_for_timeout(1_000)
         if await _looks_logged_in(page, portal["service_name"]):
             logger.info("Login detected")
             logger.info("Portal home loaded")
             return
+        if slider_attempts < MAX_LOGIN_SLIDER_ATTEMPTS and await slider_visible(page):
+            slider_attempts += 1
+            logger.info("Login slider attempt %d/%d", slider_attempts, MAX_LOGIN_SLIDER_ATTEMPTS)
+            try:
+                await solve_slider(page, logger)
+                await page.wait_for_timeout(1_700)
+            except ValueError as exc:
+                logger.warning("Login slider image detection failed: %s", exc)
+                refresh = page.locator("#sliderDiv .refreshIcon")
+                if slider_attempts < MAX_LOGIN_SLIDER_ATTEMPTS and await refresh.count() and await refresh.is_visible():
+                    await refresh.click()
+        await page.wait_for_timeout(1_000)
     raise BookingError(BookingStatus.LOGIN_REQUIRED, "Manual login timed out")
 
 
@@ -141,10 +165,22 @@ async def ensure_service_login(
         logger,
     )
     deadline = time.monotonic() + int(config["portal"].get("login_wait_seconds", 600))
+    slider_attempts = 0
     while time.monotonic() < deadline:
-        await page.wait_for_timeout(1_000)
         login_form_present = await page.locator("input[type=password]").count() > 0
         if not login_form_present and not any(marker in page.url.lower() for marker in LOGIN_MARKERS):
             logger.info("Service login detected")
             return
+        if slider_attempts < MAX_LOGIN_SLIDER_ATTEMPTS and await slider_visible(page):
+            slider_attempts += 1
+            logger.info("Service login slider attempt %d/%d", slider_attempts, MAX_LOGIN_SLIDER_ATTEMPTS)
+            try:
+                await solve_slider(page, logger)
+                await page.wait_for_timeout(1_700)
+            except ValueError as exc:
+                logger.warning("Service slider image detection failed: %s", exc)
+                refresh = page.locator("#sliderDiv .refreshIcon")
+                if slider_attempts < MAX_LOGIN_SLIDER_ATTEMPTS and await refresh.count() and await refresh.is_visible():
+                    await refresh.click()
+        await page.wait_for_timeout(1_000)
     raise BookingError(BookingStatus.LOGIN_REQUIRED, "Service login timed out")

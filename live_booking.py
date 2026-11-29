@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 import time
 from copy import deepcopy
@@ -12,9 +13,15 @@ from typing import Any
 from playwright.async_api import Page, TimeoutError as PlaywrightTimeoutError
 
 from models import Availability, BookingAttemptResult, BookingError, BookingStatus, SlotStatus
+from slider_captcha import slider_visible, solve_slider
 
 
 EXPECTED_SLOTS = [f"{hour:02d}:00-{hour + 1:02d}:00" for hour in range(8, 22)]
+MAX_BOOKING_SLIDER_ATTEMPTS = 5
+
+
+class _SliderRequired(Exception):
+    pass
 
 
 @dataclass(slots=True)
@@ -31,6 +38,10 @@ def is_release_not_open_message(message: str) -> bool:
     normalized = re.sub(r"\s+", " ", message).strip()
     mentions_release_time = any(marker in normalized for marker in ("8:00", "8点"))
     return mentions_release_time and "开放预约" in normalized and "再试" in normalized
+
+
+def is_daily_limit_message(message: str) -> bool:
+    return "每天最多预约" in message and "超出限额" in message
 
 
 def is_transient_selection_conflict_message(message: str) -> bool:
@@ -236,59 +247,94 @@ async def submit_selected_booking(
             full_page=True,
         )
     request_observed = False
+    post_request = lambda request: "confirmBdmInfo" in request.url and request.method == "POST"
+    post_response = lambda response: post_request(response.request)
     try:
-        async with page.expect_response(
-            lambda response: "confirmBdmInfo" in response.url
-            and response.request.method == "POST",
-            timeout=response_timeout_ms,
-        ) as response_info:
-            try:
-                async with page.expect_request(
-                    lambda request: "confirmBdmInfo" in request.url
-                    and request.method == "POST",
-                    timeout=request_start_timeout_ms,
-                ) as request_info:
-                    await submit.click()
-                submission_request = await request_info.value
-                request_observed = True
-                if request_template_sink is not None:
-                    try:
-                        payload = submission_request.post_data_json
-                        headers = await submission_request.all_headers()
-                        allowed_headers = {
-                            key: value
-                            for key, value in headers.items()
-                            if key.lower() in {
-                                "authorization",
-                                "content-type",
-                                "origin",
-                                "referer",
-                                "token",
-                            }
-                            or key.lower().startswith("x-")
-                        }
-                        if isinstance(payload, dict):
-                            request_template_sink.append(
-                                SubmissionRequestTemplate(
-                                    submission_request.url,
-                                    allowed_headers,
-                                    deepcopy(payload),
-                                )
-                            )
-                    except Exception as exc:
-                        logger.warning("Could not capture submission template: %s", exc)
-            except PlaywrightTimeoutError as exc:
-                logger.warning(
-                    "SUBMISSION_NOT_SENT venue=%d slot=%s timeout_ms=%d",
-                    venue,
-                    slot,
-                    request_start_timeout_ms,
+        try:
+            async with page.expect_response(post_response, timeout=response_timeout_ms) as response_info:
+                try:
+                    async with page.expect_request(
+                        post_request, timeout=request_start_timeout_ms
+                    ) as request_info:
+                        await submit.click()
+                    submission_request = await request_info.value
+                    request_observed = True
+                except PlaywrightTimeoutError as exc:
+                    if await slider_visible(page):
+                        raise _SliderRequired from exc
+                    if os.getenv("BOOKING_DEBUG_TRACE") == "1":
+                        diagnostic = root / "screenshots" / (
+                            f"debug_no_request_{venue}_{slot[:2]}_"
+                            f"{datetime.now():%Y%m%d_%H%M%S_%f}.png"
+                        )
+                        try:
+                            await page.screenshot(path=str(diagnostic), full_page=True)
+                            logger.warning("No-request page screenshot saved: %s", diagnostic)
+                        except Exception as screenshot_exc:
+                            logger.warning("Could not capture no-request page: %s", screenshot_exc)
+                    logger.warning(
+                        "SUBMISSION_NOT_SENT venue=%d slot=%s timeout_ms=%d",
+                        venue, slot, request_start_timeout_ms,
+                    )
+                    raise BookingError(
+                        BookingStatus.NETWORK_ERROR,
+                        "Submission request was not sent (request_sent=false)",
+                    ) from exc
+            response = await response_info.value
+        except _SliderRequired:
+            logger.info("Slider captcha appeared before submission")
+            for slider_attempt in range(1, MAX_BOOKING_SLIDER_ATTEMPTS + 1):
+                logger.info(
+                    "Booking slider attempt %d/%d",
+                    slider_attempt,
+                    MAX_BOOKING_SLIDER_ATTEMPTS,
                 )
-                raise BookingError(
-                    BookingStatus.NETWORK_ERROR,
-                    "Submission request was not sent (request_sent=false)",
-                ) from exc
-        response = await response_info.value
+                try:
+                    async with page.expect_response(post_response, timeout=12_000) as response_info:
+                        async with page.expect_request(post_request, timeout=2_000) as request_info:
+                            await solve_slider(page, logger)
+                        submission_request = await request_info.value
+                        request_observed = True
+                    response = await response_info.value
+                    break
+                except ValueError as captcha_exc:
+                    logger.warning("Booking slider detection failed: %s", captcha_exc)
+                except PlaywrightTimeoutError as captcha_exc:
+                    if request_observed:
+                        raise BookingError(
+                            BookingStatus.NETWORK_ERROR,
+                            "Submission response timed out (request_sent=true)",
+                        ) from captcha_exc
+                    logger.warning("Booking slider did not produce a request: %s", captcha_exc)
+
+                if slider_attempt == MAX_BOOKING_SLIDER_ATTEMPTS:
+                    raise BookingError(
+                        BookingStatus.NETWORK_ERROR,
+                        f"Slider verification failed after {MAX_BOOKING_SLIDER_ATTEMPTS} attempts",
+                    )
+                await page.wait_for_timeout(300)
+                if not await slider_visible(page):
+                    raise BookingError(
+                        BookingStatus.NETWORK_ERROR,
+                        "Slider disappeared without a booking request (request_sent=false)",
+                    )
+        if request_template_sink is not None:
+            try:
+                request_payload = submission_request.post_data_json
+                headers = await submission_request.all_headers()
+                allowed_headers = {
+                    key: value for key, value in headers.items()
+                    if key.lower() in {"authorization", "content-type", "origin", "referer", "token"}
+                    or key.lower().startswith("x-")
+                }
+                if isinstance(request_payload, dict):
+                    request_template_sink.append(
+                        SubmissionRequestTemplate(
+                            submission_request.url, allowed_headers, deepcopy(request_payload)
+                        )
+                    )
+            except Exception as capture_exc:
+                logger.warning("Could not capture submission template: %s", capture_exc)
         payload: Any = await response.json()
     except PlaywrightTimeoutError as exc:
         logger.warning(
