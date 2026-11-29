@@ -94,6 +94,7 @@ h1 { margin: 0; font-size: clamp(36px, 5vw, 58px); line-height: 1; letter-spacin
 .console-panel { margin-top: 20px; overflow: hidden; }
 .console-heading { padding: 20px 24px; display: flex; justify-content: space-between; align-items: center; gap: 20px; }
 .console-heading p { font-size: 14px; }
+.console-actions { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; justify-content: flex-end; }
 .text-button { border: 0; background: transparent; color: var(--blue); font-weight: 700; cursor: pointer; }
 #logs { margin: 0; min-height: 190px; max-height: 360px; overflow: auto; padding: 20px 24px; background: #0e2039; color: #dcecff; font: 12px/1.7 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: pre-wrap; }
 
@@ -113,4 +114,6 @@ dialog::backdrop { background: rgba(10,28,54,.55); backdrop-filter: blur(4px); }
   .actions .button { flex: 1; }
   .custom-time { flex-wrap: wrap; }
   .custom-time > div { flex-basis: 100%; }
+  .console-heading { align-items: flex-start; flex-direction: column; gap: 10px; }
+  .console-actions { justify-content: flex-start; }
 }

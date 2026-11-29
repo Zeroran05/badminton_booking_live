@@ -78,7 +78,10 @@
             <h2>运行状态</h2>
             <p id="runSummary">尚未启动任务</p>
           </div>
-          <button class="text-button" id="clearLogs">清空显示</button>
+          <div class="console-actions">
+            <button class="text-button" id="copyLogs" type="button">复制日志</button>
+            <button class="text-button" id="clearLogs" type="button">清空显示</button>
+          </div>
         </div>
         <pre id="logs" aria-live="polite">等待启动…</pre>
       </section>

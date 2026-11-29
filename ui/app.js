@@ -15,6 +15,7 @@ const elements = {
   statusPill: document.querySelector("#statusPill"),
   summary: document.querySelector("#runSummary"),
   logs: document.querySelector("#logs"),
+  copyLogs: document.querySelector("#copyLogs"),
   credentialNotice: document.querySelector("#credentialNotice"),
   customStart: document.querySelector("#customStart"),
   addTime: document.querySelector("#addTimeButton"),
@@ -233,6 +234,33 @@ elements.stop.addEventListener("click", async () => {
     updateStatus(status);
     showToast("正在停止任务");
   } catch (error) { showToast(error.message); }
+});
+elements.copyLogs.addEventListener("click", async () => {
+  const content = elements.logs.textContent.trim();
+  if (!content || content === "等待启动…") {
+    showToast("暂无日志可复制");
+    return;
+  }
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(content);
+    } else {
+      const temporary = document.createElement("textarea");
+      temporary.value = content;
+      temporary.style.position = "fixed";
+      temporary.style.opacity = "0";
+      document.body.appendChild(temporary);
+      temporary.select();
+      try {
+        if (!document.execCommand("copy")) throw new Error("复制失败");
+      } finally {
+        temporary.remove();
+      }
+    }
+    showToast("日志已复制，可以直接粘贴发送");
+  } catch (_) {
+    showToast("复制失败，请选中日志手动复制");
+  }
 });
 document.querySelector("#clearLogs").addEventListener("click", () => {
   elements.logs.textContent = "";
