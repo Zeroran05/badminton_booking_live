@@ -1,3 +1,5 @@
+import asyncio
+import logging
 from datetime import date
 
 import pytest
@@ -13,7 +15,7 @@ from main import (
 from models import BookingAttemptResult
 from strategy import choose_continuation_plan, choose_plan
 from browser import NetworkObserver
-from live_booking import has_consecutive_pair, slot_to_input_value
+from live_booking import count_available_venues, has_consecutive_pair, scan_all_venues, slot_to_input_value
 from scheduler import next_daily_run
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -110,6 +112,42 @@ def test_continuation_prefers_the_original_venue() -> None:
     )
     assert plan is not None
     assert plan.selections == [(6, "16:00-17:00")]
+
+
+def test_continuation_scans_original_venue_before_early_stop(monkeypatch) -> None:
+    scanned = []
+
+    async def scan_venue(page, venue, target_date):
+        scanned.append(venue)
+        return record(venue, {"15:00-16:00"})
+
+    monkeypatch.setattr("live_booking.scan_venue", scan_venue)
+    records = asyncio.run(scan_all_venues(
+        None, [3, 2, 4, 1, 5, 6], "2026-12-02", logging.getLogger("continuation-scan"),
+        early_stop_slots=["15:00-16:00"], preferred_venue=6,
+    ))
+    assert scanned == [6]
+    assert [item.venue for item in records] == [6]
+
+
+def test_first_booking_waits_for_two_courts_before_early_stop(monkeypatch) -> None:
+    scanned = []
+
+    async def scan_venue(page, venue, target_date):
+        scanned.append(venue)
+        available = {"14:00-15:00", "15:00-16:00"} if venue in {3, 6} else set()
+        return record(venue, available)
+
+    monkeypatch.setattr("live_booking.scan_venue", scan_venue)
+    target_slots = {"14:00-15:00", "15:00-16:00"}
+    records = asyncio.run(scan_all_venues(
+        None, [3, 2, 4, 1, 5, 6], "2026-12-02", logging.getLogger("first-scan"),
+        early_stop_slots=list(target_slots), minimum_available_venues=2,
+        target_slots=target_slots,
+    ))
+    assert scanned == [3, 2, 4, 1, 5, 6]
+    assert count_available_venues(records, target_slots) == 2
+    assert count_available_venues(records[:-1], target_slots) == 1
 
 
 def test_same_venue_pair_uses_parallel_path() -> None:

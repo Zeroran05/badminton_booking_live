@@ -151,7 +151,7 @@ def test_api_timeout_checks_progress_before_browser_fallback(monkeypatch) -> Non
     assert progress_checks == ["09:00-10:00"]
 
 
-def test_recovery_returns_from_progress_page_to_booking_form(monkeypatch) -> None:
+def test_progress_page_reuses_form_only_with_loaded_profile(monkeypatch) -> None:
     class FakePage:
         def __init__(self) -> None:
             self.screen = "progress"
@@ -205,12 +205,88 @@ def test_recovery_returns_from_progress_page_to_booking_form(monkeypatch) -> Non
 
     monkeypatch.setattr(main, "ensure_service_login", noop)
     monkeypatch.setattr(main, "accept_notice_if_present", noop)
+    monkeypatch.setattr(main, "wait_for_booking_identity", noop)
     recovered = asyncio.run(main.reset_booking_form_after_rejection(
         page, {"portal": {}}, logging.getLogger("form-recovery-test"), "", ""
     ))
     assert recovered
     assert page.reloads == 1
     assert page.screen == "booking"
+
+    async def missing_profile(*args, **kwargs):
+        raise BookingError(BookingStatus.NETWORK_ERROR, "Applicant profile fields did not load")
+
+    page.screen = "progress"
+    monkeypatch.setattr(main, "wait_for_booking_identity", missing_profile)
+    recovered = asyncio.run(main.reset_booking_form_after_rejection(
+        page, {"portal": {}}, logging.getLogger("form-recovery-test"), "", ""
+    ))
+    assert not recovered
+    assert page.reloads == 2
+    assert page.screen == "booking"
+
+
+def test_return_to_form_rejects_missing_profile(monkeypatch) -> None:
+    class Form:
+        def is_closed(self):
+            return False
+
+        def locator(self, selector):
+            return self
+
+        def filter(self, **kwargs):
+            return self
+
+        @property
+        def first(self):
+            return self
+
+        async def count(self):
+            return 1
+
+        async def is_visible(self):
+            return True
+
+    async def missing_profile(*args, **kwargs):
+        raise BookingError(BookingStatus.NETWORK_ERROR, "Applicant profile fields did not load")
+
+    monkeypatch.setattr(main, "wait_for_booking_identity", missing_profile)
+    assert not asyncio.run(main.return_to_booking_form(Form(), logging.getLogger("form-test")))
+
+
+def test_missing_contact_after_first_booking_reopens_service(monkeypatch) -> None:
+    class ClosingPage:
+        def is_closed(self):
+            return True
+
+    old_page = ClosingPage()
+    fresh_page = object()
+    opened = []
+
+    async def ready(*args, **kwargs):
+        return None
+
+    async def missing_contact(*args, **kwargs):
+        raise BookingError(BookingStatus.CONTACT_INPUT_NOT_FOUND)
+
+    async def portal(*args, **kwargs):
+        opened.append("portal")
+        return object()
+
+    async def service(*args, **kwargs):
+        opened.append("service")
+        return fresh_page
+
+    monkeypatch.setattr(main, "wait_for_booking_identity", ready)
+    monkeypatch.setattr(main, "fill_contact", missing_contact)
+    monkeypatch.setattr(main, "prepare_portal_page", portal)
+    monkeypatch.setattr(main, "open_booking_service", service)
+    page, form_ready = asyncio.run(main.prepare_serial_booking_form(
+        old_page, object(), {}, logging.getLogger("contact-recovery-test"), "", "", "123"
+    ))
+    assert page is fresh_page
+    assert not form_ready
+    assert opened == ["portal", "service"]
 
 
 class FakeApiRequest:

@@ -44,6 +44,11 @@ def is_daily_limit_message(message: str) -> bool:
     return "每天最多预约" in message and "超出限额" in message
 
 
+def is_rate_limit_message(message: str) -> bool:
+    normalized = re.sub(r"\s+", "", message)
+    return "操作过于频繁" in normalized and "分钟后再试" in normalized
+
+
 def is_transient_selection_conflict_message(message: str) -> bool:
     """Detect the form/session residue seen after release-gate retries."""
     normalized = re.sub(r"\s+", " ", message).strip()
@@ -169,6 +174,14 @@ def has_consecutive_pair(
     )
 
 
+def count_available_venues(records: list[Availability], target_slots: set[str]) -> int:
+    """Count distinct courts offering at least one acceptable hour."""
+    return sum(
+        any(record.slots.get(slot) == SlotStatus.AVAILABLE for slot in target_slots)
+        for record in records
+    )
+
+
 async def scan_all_venues(
     page: Page,
     venue_priority: list[int],
@@ -177,11 +190,18 @@ async def scan_all_venues(
     completed: set[tuple[int, str]] | None = None,
     early_stop_slots: list[str] | None = None,
     allow_different_venues: bool = True,
+    preferred_venue: int | None = None,
+    minimum_available_venues: int = 1,
+    target_slots: set[str] | None = None,
 ) -> list[Availability]:
     started = time.perf_counter()
     records: list[Availability] = []
     completed = completed or set()
-    for venue in venue_priority:
+    scan_order = list(venue_priority)
+    if preferred_venue in scan_order:
+        scan_order.remove(preferred_venue)
+        scan_order.insert(0, preferred_venue)
+    for venue in scan_order:
         record = await scan_venue(page, venue, target_date)
         # Once an hour has been booked, do not book the same person into another
         # venue during that hour. Continue looking for the complementary hour.
@@ -195,7 +215,7 @@ async def scan_all_venues(
             early_stop_slots,
             venue_priority,
             allow_different_venues,
-        ):
+        ) and count_available_venues(records, target_slots or set(early_stop_slots)) >= minimum_available_venues:
             logger.info("Priority target found; stopping scan early")
             break
     logger.info("Availability scan completed in %.3f seconds", time.perf_counter() - started)

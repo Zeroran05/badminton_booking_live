@@ -22,6 +22,8 @@ booking:
   # LIVE_BOOKING_CONFIRM=I_UNDERSTAND_THIS_CREATES_REAL_BOOKINGS。
   live_enabled: true
   max_successful_bookings: 2
+  # 第一笔提交前，至少两个不同场地出现可接受的时间；第二笔不再等待此条件。
+  minimum_available_venues_before_first_booking: 2
   # “最多两笔”由 max_successful_bookings 控制；失败重试使用独立上限。
   max_failed_submission_attempts: 6
   # 实验分支：浏览器负责登录和生成真实请求模板，两个小时由接口并发提交。
