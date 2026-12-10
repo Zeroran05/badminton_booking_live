@@ -92,10 +92,21 @@ def test_write_effective_config_does_not_modify_base_config(tmp_path, monkeypatc
 def test_build_command_is_dry_run_by_default(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(ui_server, "write_effective_config", lambda settings: tmp_path / "ui.yaml")
     monkeypatch.setattr(ui_server.sys, "platform", "test")
-    command = ui_server.build_command(ui_server.default_settings(), live=False)
+    settings = ui_server.default_settings()
+    settings["dual_account_enabled"] = False
+    command = ui_server.build_command(settings, live=False)
     assert "--run-now" in command
     assert "--once" in command
     assert "--live" not in command
+
+
+def test_build_command_uses_dual_account_when_enabled(monkeypatch) -> None:
+    monkeypatch.setattr(ui_server.sys, "platform", "test")
+    settings = ui_server.default_settings()
+    settings["dual_account_enabled"] = True
+    command = ui_server.build_command(settings, live=True)
+    assert command[1].endswith("dual_account.py")
+    assert "--live" in command
 
 
 def test_configure_macos_wake_uses_daily_0757(monkeypatch) -> None:

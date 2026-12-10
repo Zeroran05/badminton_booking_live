@@ -76,6 +76,7 @@ def default_settings() -> dict[str, Any]:
     return {
         "release_delay_seconds": 0,
         "wake_enabled": False,
+        "dual_account_enabled": (ROOT / ".env.second").is_file(),
         "venue_priority": [int(item) for item in config["booking"]["venue_priority"]],
         "time_groups": [
             {
@@ -143,6 +144,7 @@ def validate_settings(raw: Any) -> dict[str, Any]:
     return {
         "release_delay_seconds": int(delay) if delay.is_integer() else delay,
         "wake_enabled": bool(raw.get("wake_enabled", defaults["wake_enabled"])),
+        "dual_account_enabled": bool(raw.get("dual_account_enabled", defaults["dual_account_enabled"])),
         "venue_priority": venues,
         "time_groups": groups,
     }
@@ -204,6 +206,14 @@ def credentials_status() -> dict[str, bool]:
     }
 
 
+def second_account_ready() -> bool:
+    values = dotenv_values(ROOT / ".env.second")
+    first = dotenv_values(ROOT / ".env")
+    return all(str(values.get(key) or "").strip() for key in (
+        "CONTACT_PHONE", "PORTAL_USERNAME", "PORTAL_PASSWORD"
+    )) and values.get("PORTAL_USERNAME") != first.get("PORTAL_USERNAME")
+
+
 def configure_macos_wake(enabled: bool) -> None:
     if sys.platform != "darwin":
         raise SettingsError("自动唤醒设置目前仅支持 macOS")
@@ -227,19 +237,19 @@ def configure_macos_wake(enabled: bool) -> None:
 
 
 def build_command(settings: dict[str, Any], live: bool) -> list[str]:
-    config_path = write_effective_config(settings)
-    command = [
-        sys.executable,
-        str(ROOT / "main.py"),
-        "--config",
-        str(config_path),
-        "--release-delay-seconds",
-        str(settings["release_delay_seconds"]),
-    ]
-    if live:
-        command.append("--live")
+    if settings.get("dual_account_enabled"):
+        command = [sys.executable, str(ROOT / "dual_account.py")]
+        command.append("--live" if live else "--run-now")
     else:
-        command.extend(["--run-now", "--once"])
+        config_path = write_effective_config(settings)
+        command = [
+            sys.executable, str(ROOT / "main.py"), "--config", str(config_path),
+            "--release-delay-seconds", str(settings["release_delay_seconds"]),
+        ]
+        if live:
+            command.append("--live")
+        else:
+            command.extend(["--run-now", "--once"])
 
     if sys.platform == "darwin" and shutil.which("caffeinate"):
         return ["caffeinate", "-is", *command]
@@ -419,6 +429,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     "platform": sys.platform,
                     "wake_supported": sys.platform == "darwin",
                     "credentials_ready": all(creds.values()),
+                    "second_account_ready": second_account_ready(),
                     "credential_fields": creds,
                 }
             )
@@ -463,6 +474,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 settings = save_settings(body.get("settings", {}))
                 if live and not all(credentials_status().values()):
                     raise SettingsError(".env 中的手机号、账号或密码尚未填写完整")
+                if settings["dual_account_enabled"] and not second_account_ready():
+                    raise SettingsError("双账号模式需要填写不同账号的 .env.second")
                 self._json(MANAGER.start(settings, live), HTTPStatus.CREATED)
                 return
             if self.path == "/api/stop":

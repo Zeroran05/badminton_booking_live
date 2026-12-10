@@ -9,6 +9,7 @@ const elements = {
   timeGroups: document.querySelector("#timeGroups"),
   venuePriority: document.querySelector("#venuePriority"),
   delay: document.querySelector("#delay"),
+  dualAccountEnabled: document.querySelector("#dualAccountEnabled"),
   start: document.querySelector("#startButton"),
   dryRun: document.querySelector("#dryRunButton"),
   stop: document.querySelector("#stopButton"),
@@ -122,6 +123,7 @@ function collectSettings() {
   return {
     ...state.settings,
     release_delay_seconds: Number(elements.delay.value),
+    dual_account_enabled: elements.dualAccountEnabled.checked,
     wake_enabled: state.settings.wake_enabled,
   };
 }
@@ -188,6 +190,7 @@ elements.confirmStart.addEventListener("click", (event) => {
 });
 elements.dryRun.addEventListener("click", () => startTask(false));
 elements.delay.addEventListener("change", scheduleSave);
+elements.dualAccountEnabled.addEventListener("change", scheduleSave);
 elements.applyWake.addEventListener("click", async () => {
   elements.applyWake.disabled = true;
   elements.applyWake.textContent = "正在等待系统确认…";
@@ -277,6 +280,7 @@ async function initialize() {
     const payload = await api("/api/config");
     state.settings = payload.settings;
     elements.delay.value = state.settings.release_delay_seconds;
+    elements.dualAccountEnabled.checked = state.settings.dual_account_enabled;
     elements.wakeEnabled.checked = state.settings.wake_enabled;
     elements.wakeOption.hidden = !payload.wake_supported;
     elements.credentialNotice.hidden = payload.credentials_ready;

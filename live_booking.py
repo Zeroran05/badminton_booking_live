@@ -419,6 +419,7 @@ async def submit_booking_via_api(
     slot: str,
     logger: logging.Logger,
     timeout_ms: int = 2_000,
+    response_trace: list[dict[str, Any]] | None = None,
 ) -> BookingAttemptResult:
     """Submit one booking through the same authenticated endpoint used by the SPA."""
     payload = deepcopy(template.payload)
@@ -431,6 +432,12 @@ async def submit_booking_via_api(
             headers=template.headers,
             timeout=timeout_ms,
         )
+        if response_trace is not None:
+            response_trace.append({
+                "at": datetime.now().astimezone().isoformat(),
+                "http_status": response.status,
+                "source": "api",
+            })
         body: Any = await response.json()
     except PlaywrightTimeoutError as exc:
         raise BookingError(

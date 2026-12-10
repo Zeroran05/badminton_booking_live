@@ -99,7 +99,11 @@ async def open_booking_page(
     open_timeout_seconds: float = 15,
 ) -> EntryResult:
     logger.info("Searching for badminton booking service")
+    deadline = asyncio.get_running_loop().time() + open_timeout_seconds
     found = await _find_entry(page, service_name)
+    while not found and asyncio.get_running_loop().time() < deadline:
+        await asyncio.sleep(0.25)
+        found = await _find_entry(page, service_name)
     if not found:
         raise BookingError(BookingStatus.PORTAL_ENTRY_NOT_FOUND)
     frame, entry = found

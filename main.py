@@ -120,13 +120,17 @@ async def prepare_portal_page(context, config, logger, username: str, password: 
 
 async def open_booking_service(context, page, config, logger, username: str, password: str):
     portal_cfg = config["portal"]
-    result = await open_booking_page(
-        context,
-        page,
-        portal_cfg["service_name"],
-        logger,
-        float(portal_cfg.get("service_open_wait_seconds", 15)),
-    )
+    try:
+        result = await open_booking_page(
+            context,
+            page,
+            portal_cfg["service_name"],
+            logger,
+            float(portal_cfg.get("service_open_wait_seconds", 15)),
+        )
+    except Exception:
+        await save_failure_artifacts(page, ROOT, logger)
+        raise
     page = result.page
     try:
         await ensure_service_login(page, config, logger, username, password)
@@ -166,7 +170,13 @@ async def return_to_booking_form(page, logger) -> bool:
 
 async def booking_form_visible(page) -> bool:
     submit = page.locator("button").filter(has_text=re.compile(r"提\s*交")).first
-    return bool(await submit.count() and await submit.is_visible())
+    contact = page.get_by_text("联系方式", exact=True).first
+    return bool(
+        await submit.count()
+        and await submit.is_visible()
+        and await contact.count()
+        and await contact.is_visible()
+    )
 
 
 async def reset_booking_form_after_rejection(
@@ -664,7 +674,8 @@ async def attempt_api_parallel_pair(
 
 async def run(args: argparse.Namespace) -> int:
     load_dotenv(ROOT / ".env")
-    logger = setup_logger(ROOT / "logs")
+    log_dir = Path(os.getenv("BOOKING_LOG_DIR", str(ROOT / "logs")))
+    logger = setup_logger(log_dir)
     removed_screenshots = remove_old_screenshots(ROOT, logger)
     if removed_screenshots:
         logger.info("Removed %d screenshots older than seven days", removed_screenshots)
@@ -843,7 +854,7 @@ async def run(args: argparse.Namespace) -> int:
                     },
                     "availability": [record.to_dict() for record in records],
                 }
-                (ROOT / "logs" / "latest_scan.json").write_text(
+                (log_dir / "latest_scan.json").write_text(
                     json.dumps(snapshot, ensure_ascii=False, indent=2), encoding="utf-8"
                 )
 

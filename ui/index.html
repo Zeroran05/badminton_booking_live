@@ -55,6 +55,7 @@
           <div>
             <h2>开启预约</h2>
             <p>程序会提前 1 分钟进入门户，并在 08:00 后延时 <label><input id="delay" type="number" min="0" max="600" step="1" /> 秒</label> 开始探测。建议保持 0；服务器未开放时会自动重试。</p>
+            <label class="switch-row"><input id="dualAccountEnabled" type="checkbox" /><span><strong>双账号并行预约</strong><small>两个独立窗口各约一小时；失败时由成功账号接手</small></span></label>
             <div class="wake-option" id="wakeOption" hidden>
               <label class="switch-row">
                 <input id="wakeEnabled" type="checkbox" />
@@ -92,7 +93,7 @@
         <p class="eyebrow">最后确认</p>
         <h2>开启后会真实提交预约</h2>
         <p>任务会按照当前时间和场地优先级运行，最多预约两笔。请保持电脑接电、开盖且不要退出登录。</p>
-        <label class="confirm-check"><input id="confirmCheck" type="checkbox" /> 我确认使用的是本人账号，并同意真实提交预约</label>
+        <label class="confirm-check"><input id="confirmCheck" type="checkbox" /> 我确认账号已获持有人授权，并同意真实提交预约</label>
         <div class="dialog-actions">
           <button class="button secondary" value="cancel">取消</button>
           <button class="button primary" id="confirmStart" value="default" disabled>确认开启</button>

@@ -168,6 +168,8 @@ def test_progress_page_reuses_form_only_with_loaded_profile(monkeypatch) -> None
             return self
 
         def get_by_text(self, text, exact):
+            if text == "联系方式":
+                return FormLocator(self)
             assert text == "羽毛球场地预约"
             return self
 

@@ -4,7 +4,7 @@ import logging
 import time
 from typing import Any
 
-from playwright.async_api import Page, TimeoutError as PlaywrightTimeoutError
+from playwright.async_api import Error as PlaywrightError, Page, TimeoutError as PlaywrightTimeoutError
 
 from models import BookingError, BookingStatus
 from slider_captcha import slider_visible, solve_slider
@@ -12,6 +12,8 @@ from slider_captcha import slider_visible, solve_slider
 
 LOGIN_MARKERS = ("login", "auth", "cas", "sso")
 MAX_LOGIN_SLIDER_ATTEMPTS = 5
+PORTAL_NAVIGATION_ATTEMPTS = 3
+PORTAL_NAVIGATION_TIMEOUT_MS = 20_000
 
 
 async def autofill_login_form(
@@ -100,7 +102,34 @@ async def ensure_login(
 ) -> None:
     portal = config["portal"]
     logger.info("Opening HITsz portal")
-    await page.goto(portal["url"], wait_until="domcontentloaded", timeout=60_000)
+    for attempt in range(1, PORTAL_NAVIGATION_ATTEMPTS + 1):
+        try:
+            await page.goto(
+                portal["url"],
+                wait_until="domcontentloaded",
+                timeout=PORTAL_NAVIGATION_TIMEOUT_MS,
+            )
+            break
+        except PlaywrightError as exc:
+            transient = any(
+                marker in str(exc)
+                for marker in (
+                    "ERR_TIMED_OUT",
+                    "ERR_CONNECTION_RESET",
+                    "ERR_CONNECTION_CLOSED",
+                    "ERR_PROXY_CONNECTION_FAILED",
+                    "Timeout",
+                )
+            )
+            if not transient or attempt == PORTAL_NAVIGATION_ATTEMPTS:
+                raise
+            logger.warning(
+                "Portal navigation failed (%s/%s); retrying: %s",
+                attempt,
+                PORTAL_NAVIGATION_ATTEMPTS,
+                str(exc).splitlines()[0],
+            )
+            await page.wait_for_timeout(500)
     await page.wait_for_timeout(2_000)
     if await _looks_logged_in(page, portal["service_name"]):
         logger.info("Login detected")
