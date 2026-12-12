@@ -37,6 +37,8 @@ def test_second_account_env_does_not_inherit_first_credentials(tmp_path, monkeyp
     env = dual_account.account_environment(path, "second", False)
     assert env["PORTAL_USERNAME"] == "second-user"
     assert env["BOOKING_LOG_DIR"].endswith("data/dual_account/second/logs")
+    assert env["BOOKING_SKIP_SCREENSHOT_CLEANUP"] == "1"
+    assert dual_account.account_environment(path, "first", False)["BOOKING_SKIP_SCREENSHOT_CLEANUP"] == "0"
     assert "LIVE_BOOKING_CONFIRM" not in env
     with pytest.raises(ValueError):
         dual_account.parse_window("14:00-18:00")

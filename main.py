@@ -60,6 +60,9 @@ def remove_old_screenshots(root: Path, logger, now: datetime | None = None) -> i
             if path.stat().st_mtime < cutoff:
                 path.unlink()
                 removed += 1
+        except FileNotFoundError:
+            # Another task may have already removed it after glob() or stat().
+            continue
         except OSError as exc:
             logger.warning("Could not remove old screenshot %s: %s", path.name, exc)
     return removed
@@ -676,9 +679,10 @@ async def run(args: argparse.Namespace) -> int:
     load_dotenv(ROOT / ".env")
     log_dir = Path(os.getenv("BOOKING_LOG_DIR", str(ROOT / "logs")))
     logger = setup_logger(log_dir)
-    removed_screenshots = remove_old_screenshots(ROOT, logger)
-    if removed_screenshots:
-        logger.info("Removed %d screenshots older than seven days", removed_screenshots)
+    if os.getenv("BOOKING_SKIP_SCREENSHOT_CLEANUP") != "1":
+        removed_screenshots = remove_old_screenshots(ROOT, logger)
+        if removed_screenshots:
+            logger.info("Removed %d screenshots older than seven days", removed_screenshots)
     config = load_config(args.config)
     context = None
     page = None

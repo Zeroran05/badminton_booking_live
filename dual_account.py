@@ -77,6 +77,8 @@ def account_environment(path: Path, label: str, live: bool) -> dict[str, str]:
     if live:
         env["LIVE_BOOKING_CONFIRM"] = LIVE_CONFIRMATION
     env["BOOKING_LOG_DIR"] = str(ROOT / "data" / "dual_account" / label / "logs")
+    # Both workers share screenshots/, so only the first performs retention.
+    env["BOOKING_SKIP_SCREENSHOT_CLEANUP"] = "0" if label == "first" else "1"
     return env
 
 
@@ -162,6 +164,7 @@ async def run_pair(args: argparse.Namespace) -> int:
         failed_label = ("first", "second")[loser]
         takeover_config = write_takeover_config(configs[loser], configs[winner])
         takeover_env = environments[winner].copy()
+        takeover_env["BOOKING_SKIP_SCREENSHOT_CLEANUP"] = "1"
         takeover_env["BOOKING_LOG_DIR"] = str(ROOT / "data" / "dual_account" / "takeover" / "logs")
         print(f"[{label}] Taking over the {failed_label} hour with the successful account")
         takeover = await asyncio.create_subprocess_exec(
